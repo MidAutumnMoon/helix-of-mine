@@ -457,6 +457,10 @@ pub struct Indentation<'a> {
     /// The alignment, as a string containing only tabs & spaces. Storing this as a string instead of e.g.
     /// the (visual) width ensures that the alignment is preserved even if the tab width changes.
     align: Option<RopeSlice<'a>>,
+    /// The line `align` starts on (the `@anchor`'s line), in the text the
+    /// slice borrows from. `None` where `align` has no anchor (`@opaque`
+    /// preservation).
+    align_anchor_line: Option<usize>,
 }
 
 impl<'a> Indentation<'a> {
@@ -516,8 +520,9 @@ enum IndentCaptureType<'a> {
     IndentAlways,
     Outdent,
     OutdentAlways,
-    /// Alignment given as a string of whitespace
-    Align(RopeSlice<'a>),
+    /// Alignment given as a string of whitespace, with the line it starts on
+    /// (the anchor's line)
+    Align(RopeSlice<'a>, usize),
 }
 
 /// A capture from the indent query which does not define an indent but extends
@@ -601,7 +606,10 @@ fn query_indents<'a>(
             } else if capture == query.outdent_always_capture {
                 IndentCaptureType::OutdentAlways
             } else if capture == query.align_capture {
-                IndentCaptureType::Align(RopeSlice::from(""))
+                IndentCaptureType::Align(
+                    RopeSlice::from(""),
+                    text.byte_to_line(matched_node.node.start_byte() as usize),
+                )
             } else if capture == query.anchor_capture {
                 if anchor.is_some() {
                     log::error!("Invalid indent query: Encountered more than one @anchor in the same match.")
@@ -640,7 +648,7 @@ fn query_indents<'a>(
         }
         for (node_id, mut capture) in added_indent_captures {
             // Set the anchor for all align queries.
-            if let IndentCaptureType::Align(_) = capture.capture_type {
+            if let IndentCaptureType::Align(..) = capture.capture_type {
                 let Some(anchor) = anchor else {
                     log::error!("Invalid indent query: @align requires an accompanying @anchor.");
                     continue;
@@ -649,6 +657,7 @@ fn query_indents<'a>(
                 let line_start = text.line_to_byte(line);
                 capture.capture_type = IndentCaptureType::Align(
                     text.byte_slice(line_start..anchor.start_byte() as usize),
+                    line,
                 );
             }
             indent_captures
@@ -1060,6 +1069,34 @@ pub fn treesitter_indent_for_pos<'a>(
     pos: usize,
     new_line: bool,
 ) -> Option<Indentation<'a>> {
+    indent_for_pos(
+        query,
+        syntax,
+        loader,
+        tab_width,
+        indent_width,
+        text,
+        line,
+        pos,
+        new_line,
+    )
+    .map(|(indentation, _)| indentation)
+}
+
+/// Implementation of [`treesitter_indent_for_pos`], additionally reporting
+/// whether the position lies in the interior of an `@opaque` node.
+#[allow(clippy::too_many_arguments)]
+fn indent_for_pos<'a>(
+    query: &IndentQuery,
+    syntax: &'a Syntax,
+    loader: &syntax::Loader,
+    tab_width: usize,
+    indent_width: usize,
+    text: RopeSlice<'a>,
+    line: usize,
+    pos: usize,
+    new_line: bool,
+) -> Option<(Indentation<'a>, bool)> {
     let mut byte_pos = text.char_to_byte(pos) as u32;
     if new_line && text.get_byte(byte_pos as usize) == Some(b'\r') {
         byte_pos += 1;
@@ -1087,10 +1124,13 @@ pub fn treesitter_indent_for_pos<'a>(
         let first = line_slice
             .first_non_whitespace_char()
             .unwrap_or_else(|| line_slice.len_chars());
-        return Some(Indentation {
-            align: Some(line_slice.slice(..first)),
-            ..Default::default()
-        });
+        return Some((
+            Indentation {
+                align: Some(line_slice.slice(..first)),
+                ..Default::default()
+            },
+            true,
+        ));
     }
     // The injected walk above is relative to the injection's own tree root (the
     // embedded code starts at level 0). Shift it by the indent of the injection's
@@ -1098,7 +1138,7 @@ pub fn treesitter_indent_for_pos<'a>(
     if injected {
         result.indent += injection_base_level(syntax, text, byte_pos, tab_width, indent_width);
     }
-    Some(result)
+    Some((result, false))
 }
 
 /// Re-indents every non-blank line of `text` according to the indent query. Lines the query
@@ -1111,33 +1151,194 @@ pub fn treesitter_format_changes(
     tab_width: usize,
     text: RopeSlice,
 ) -> Vec<crate::transaction::Change> {
+    reindent_lines(
+        loader,
+        syntax,
+        indent_style,
+        tab_width,
+        text,
+        0..text.len_lines(),
+        Some(query),
+    )
+    .unwrap_or_default()
+}
+
+/// Re-indent `lines` according to the tree-sitter indent queries.
+///
+/// With `root_query`, use that query for every line (still resolving injection
+/// layers) and leave blank lines alone. Without it, look up a query for each
+/// line's layer language, return `None` if none is available, and strip blank
+/// lines unless their whitespace is literal `@opaque` content.
+///
+/// `lines` must be sorted and deduplicated.
+fn reindent_lines<'a>(
+    loader: &syntax::Loader,
+    syntax: &'a Syntax,
+    indent_style: &IndentStyle,
+    tab_width: usize,
+    text: RopeSlice<'a>,
+    lines: impl IntoIterator<Item = usize>,
+    root_query: Option<&IndentQuery>,
+) -> Option<Vec<crate::transaction::Change>> {
     let indent_width = indent_style.indent_width(tab_width);
-    let mut changes = Vec::new();
-    let mut line_start = 0;
-    for (line_idx, line) in text.lines().enumerate() {
-        if let Some(first_non_ws) = line.first_non_whitespace_char() {
-            let pos = line_start + first_non_ws;
-            let indent = treesitter_indent_for_pos(
+
+    struct ReindentLine {
+        line: usize,
+        /// Char length of the leading whitespace run.
+        ws_len: usize,
+        desired: String,
+    }
+
+    let lines = lines.into_iter();
+    let mut computed: Vec<ReindentLine> = Vec::with_capacity(lines.size_hint().0);
+    let mut any_query = root_query.is_some();
+
+    for line in lines {
+        let line_slice = text.line(line);
+        let ws_len = line_slice
+            .chars()
+            .take_while(|ch| matches!(ch, ' ' | '\t'))
+            .count();
+        // Blank: only the whitespace run and a line ending. '\r' is matched
+        // separately since `char_is_line_ending` covers it only with the
+        // unicode-lines feature.
+        let blank = line_slice
+            .chars()
+            .skip(ws_len)
+            .all(|ch| char_is_line_ending(ch) || ch == '\r');
+        let pos = if blank {
+            text.line_to_char(line)
+        } else {
+            text.line_to_char(line) + ws_len
+        };
+        let byte = text.char_to_byte(pos) as u32;
+        let query = match root_query {
+            Some(query) => query,
+            None => {
+                // Resolve per line so injections (a rust fence inside markdown)
+                // use their own language while lines without a query are skipped.
+                let layer = syntax.layer_for_byte_range(byte, byte);
+                let Some(query) = loader.indent_query(syntax.layer(layer).language) else {
+                    continue;
+                };
+                any_query = true;
+                query
+            }
+        };
+
+        if blank {
+            // Whole-document formatting leaves blank lines alone.
+            if root_query.is_some() {
+                continue;
+            }
+            // @opaque interiors keep their whitespace: it is literal content.
+            let Some((_, opaque)) = indent_for_pos(
                 query,
                 syntax,
                 loader,
                 tab_width,
                 indent_width,
                 text,
-                line_idx,
+                line,
                 pos,
                 false,
-            );
-            if let Some(indent) = indent {
-                let indent = indent.to_string(indent_style, tab_width);
-                if line.slice(..first_non_ws) != indent.as_str() {
-                    changes.push((line_start, pos, Some(indent.into())));
-                }
+            ) else {
+                continue;
+            };
+            if opaque {
+                continue;
             }
+            computed.push(ReindentLine {
+                line,
+                ws_len,
+                desired: String::new(),
+            });
+            continue;
         }
-        line_start += line.len_chars();
+
+        let Some((indentation, _)) = indent_for_pos(
+            query,
+            syntax,
+            loader,
+            tab_width,
+            indent_width,
+            text,
+            line,
+            pos,
+            false,
+        ) else {
+            continue;
+        };
+        let mut desired = indentation.to_string(indent_style, tab_width);
+
+        // An @align continuation bakes its prefix from the anchor line's
+        // original leading whitespace. When this pass also reindents the
+        // anchor line, rebuild the prefix from its new indentation so the
+        // aligned block shifts with it. Anchors precede their continuations
+        // (queries anchor to earlier tokens), so processing lines in ascending
+        // order also fixes cascaded alignment.
+        let adjusted = if let (Some(align), Some(anchor_line)) =
+            (indentation.align, indentation.align_anchor_line)
+        {
+            let anchor = if anchor_line == line {
+                Some((desired.as_str(), ws_len))
+            } else {
+                computed
+                    .binary_search_by_key(&anchor_line, |entry| entry.line)
+                    .ok()
+                    .map(|idx| (computed[idx].desired.as_str(), computed[idx].ws_len))
+            };
+            anchor.and_then(|(anchor_desired, anchor_ws_len)| {
+                // An unchanged anchor keeps the baked prefix.
+                if !differs_from_leading_ws(anchor_desired, text.line(anchor_line), anchor_ws_len) {
+                    return None;
+                }
+                // The align slice begins at the anchor line's start, so dropping
+                // the anchor line's leading-whitespace run leaves everything
+                // after it.
+                let mut base = anchor_desired.to_owned();
+                base.push_str(
+                    &align
+                        .slice(anchor_ws_len.min(align.len_chars())..)
+                        .to_string(),
+                );
+                Some(add_indent_level(
+                    whitespace_with_same_width(RopeSlice::from(base.as_str())),
+                    indentation.net_indent(),
+                    indent_style,
+                    tab_width,
+                ))
+            })
+        } else {
+            None
+        };
+        if let Some(adjusted) = adjusted {
+            desired = adjusted;
+        }
+
+        computed.push(ReindentLine {
+            line,
+            ws_len,
+            desired,
+        });
     }
-    changes
+
+    if !any_query {
+        return None;
+    }
+
+    let mut changes = Vec::new();
+    for entry in &computed {
+        if differs_from_leading_ws(&entry.desired, text.line(entry.line), entry.ws_len) {
+            let start = text.line_to_char(entry.line);
+            changes.push((
+                start,
+                start + entry.ws_len,
+                Some(Tendril::from(entry.desired.as_str())),
+            ));
+        }
+    }
+    Some(changes)
 }
 
 /// Compute indentation by *scope containment*.
@@ -1191,6 +1392,7 @@ fn containment_accounting<'a>(
     let mut outdent: usize = 0;
     let mut outdent_always: usize = 0;
     let mut align: Option<RopeSlice<'a>> = None;
+    let mut align_anchor_line: Option<usize> = None;
     // Same-line collapse: a scope contributes at most one level per physical line
     // it opens on.
     let mut counted_start_lines: Vec<usize> = Vec::new();
@@ -1206,7 +1408,7 @@ fn containment_accounting<'a>(
             let mut has_outdent = false;
             let mut has_outdent_always = false;
             let mut header_scoped = false;
-            let mut node_align: Option<RopeSlice<'a>> = None;
+            let mut node_align: Option<(RopeSlice<'a>, usize)> = None;
             for def in defs {
                 match def.capture_type {
                     IndentCaptureType::Indent => {
@@ -1219,7 +1421,7 @@ fn containment_accounting<'a>(
                     }
                     IndentCaptureType::Outdent => has_outdent = true,
                     IndentCaptureType::OutdentAlways => has_outdent_always = true,
-                    IndentCaptureType::Align(a) => node_align = Some(a),
+                    IndentCaptureType::Align(a, anchor_line) => node_align = Some((a, anchor_line)),
                 }
             }
 
@@ -1248,9 +1450,10 @@ fn containment_accounting<'a>(
             let opens_target = node_start == target_line;
 
             // Innermost containing alignment wins (first seen on the upward walk).
-            if let Some(a) = node_align {
+            if let Some((a, anchor_line)) = node_align {
                 if contains && align.is_none() {
                     align = Some(a);
+                    align_anchor_line = Some(anchor_line);
                     inside_align = Some((start, counted_start_lines.len(), indent_always));
                 }
             }
@@ -1297,6 +1500,7 @@ fn containment_accounting<'a>(
             outdent,
             outdent_always,
             align,
+            align_anchor_line,
         },
         false,
     ))
@@ -1383,6 +1587,37 @@ pub fn is_outdent_token_at(
             _ => return false,
         }
     }
+}
+
+/// Whether `desired` differs from the leading whitespace run (`ws_len` chars)
+/// of `line`.
+fn differs_from_leading_ws(desired: &str, line: RopeSlice, ws_len: usize) -> bool {
+    desired.chars().ne(line.chars().take(ws_len))
+}
+
+/// Compute the changes which reindent `lines` to the indentation computed
+/// by the tree-sitter indent queries. Blank lines are stripped to empty
+/// unless their whitespace is literal content inside an `@opaque` node, and
+/// lines whose indentation cannot be computed are left untouched.
+/// Returns `None` if no line's language has an indent query. `lines` must
+/// be sorted and deduplicated.
+pub fn reindent<'a>(
+    loader: &syntax::Loader,
+    syntax: &'a Syntax,
+    indent_style: &IndentStyle,
+    tab_width: usize,
+    text: RopeSlice<'a>,
+    lines: &[usize],
+) -> Option<Vec<crate::transaction::Change>> {
+    reindent_lines(
+        loader,
+        syntax,
+        indent_style,
+        tab_width,
+        text,
+        lines.iter().copied(),
+        None,
+    )
 }
 
 /// Returns the indentation for a new line.
@@ -1503,8 +1738,10 @@ pub fn get_scopes<'a>(syntax: Option<&'a Syntax>, text: RopeSlice, pos: usize) -
 
 #[cfg(test)]
 mod test {
+    use std::sync::LazyLock;
+
     use super::*;
-    use crate::Rope;
+    use crate::{syntax::Loader, Rope, Transaction};
 
     #[test]
     fn test_indent_level() {
@@ -1612,5 +1849,101 @@ mod test {
             ),
             None
         );
+    }
+
+    static LOADER: LazyLock<Loader> = LazyLock::new(crate::config::default_lang_loader);
+
+    fn reindent_all(source: &str, language: &str) -> Option<Vec<(usize, usize, Option<Tendril>)>> {
+        let loader = &*LOADER;
+        let language = loader.language_for_name(language).unwrap();
+        let doc = Rope::from(source);
+        let syntax = Syntax::new(doc.slice(..), language, loader).unwrap();
+        let lines: Vec<usize> = (0..doc.len_lines()).collect();
+        reindent(
+            loader,
+            &syntax,
+            &IndentStyle::Spaces(4),
+            4,
+            doc.slice(..),
+            &lines,
+        )
+    }
+
+    fn reindent_to_string(source: &str, language: &str) -> String {
+        let mut doc = Rope::from(source);
+        let changes = reindent_all(source, language).unwrap();
+        Transaction::change(&doc, changes.into_iter()).apply(&mut doc);
+        doc.to_string()
+    }
+
+    #[test]
+    fn reindent_restores_canonical_indent() {
+        assert_eq!(
+            reindent_to_string(
+                "fn main() {\n        let a = 1;\n   let b = 2;\n}\n",
+                "rust",
+            ),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n",
+        );
+    }
+
+    #[test]
+    fn reindent_is_idempotent() {
+        // Includes a strippable blank line, a tab-indented line and a
+        // mis-indented closing brace.
+        let once = reindent_to_string(
+            "fn main() {\n        let a = 1;\n   \n\tlet b = 2;\n  }\n",
+            "rust",
+        );
+        assert_eq!(once, "fn main() {\n    let a = 1;\n\n    let b = 2;\n}\n");
+        assert!(reindent_all(&once, "rust").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reindent_blank_and_opaque_lines() {
+        // The blank line outside the raw string is stripped; inside it the
+        // whitespace is string content.
+        let source = "fn main() {\n    let a = 1;\n   \n    let s = r#\"\n  \ncontent\n\"#;\n}\n";
+        let expected = "fn main() {\n    let a = 1;\n\n    let s = r#\"\n  \ncontent\n\"#;\n}\n";
+        assert_eq!(reindent_to_string(source, "rust"), expected);
+    }
+
+    #[test]
+    fn reindent_crlf_blank_lines() {
+        // A whitespace-only CRLF line counts as blank ('\r' is not a line
+        // ending without the unicode-lines feature) and is stripped.
+        assert_eq!(
+            reindent_to_string(
+                "fn main() {\r\n    let a = 1;\r\n   \r\n\tlet b = 2;\r\n  }\r\n",
+                "rust",
+            ),
+            "fn main() {\r\n    let a = 1;\r\n\r\n    let b = 2;\r\n}\r\n",
+        );
+    }
+
+    #[test]
+    fn reindent_moves_align_with_its_anchor() {
+        // The continuation is @align-ed to the anchor `a` on the `def` line,
+        // which this pass also dedents: the continuation must follow it.
+        assert_eq!(
+            reindent_to_string("  def foo(a,\n   b):\n        pass\n", "python"),
+            "def foo(a,\n        b):\n    pass\n",
+        );
+    }
+
+    #[test]
+    fn reindent_markdown_injected_code() {
+        assert_eq!(
+            reindent_to_string(
+                "prose\n\n```rust\nfn main() {\n        let a = 1;\n    }\n```\nmore prose\n",
+                "markdown",
+            ),
+            "prose\n\n```rust\nfn main() {\n    let a = 1;\n}\n```\nmore prose\n",
+        );
+    }
+
+    #[test]
+    fn reindent_without_indent_query() {
+        assert!(reindent_all("Some prose.\n\nMore prose.\n", "markdown").is_none());
     }
 }
