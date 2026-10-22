@@ -48,6 +48,7 @@ let
       ./docs
       ./runtime
       ./flake.lock
+      ./grammar-sources.json
       ./languages.toml
       (fs.fileFilter (file: lib.strings.hasInfix ".git" file.name) ./.)
       (fs.fileFilter (file: file.hasExt "svg") ./.)
