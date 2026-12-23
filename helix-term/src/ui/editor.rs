@@ -1,5 +1,5 @@
 use crate::{
-    commands::{self, OnKeyCallback, OnKeyCallbackKind},
+    commands::{self, MappableCommand, OnKeyCallback, OnKeyCallbackKind},
     compositor::{Component, Context, Event, EventResult},
     events::{OnModeSwitch, PostCommand},
     handlers::completion::CompletionItem,
@@ -1520,12 +1520,25 @@ impl Component for EditorView {
                                     {
                                         consumed = true;
                                         Some(callback)
-                                    } else if let EventResult::Consumed(callback) =
-                                        completion.handle_event(&Event::Key(key!(Enter)), &mut cx)
-                                    {
-                                        Some(callback)
                                     } else {
-                                        None
+                                        let is_completion_key =
+                                            self.keymaps.peek_command(Mode::Insert, key)
+                                                == Some(MappableCommand::completion);
+                                        // Forward `Down` instead of `Tab` so `smart_tab.supersede_menu`
+                                        // cannot suppress cycling via the `completion` binding.
+                                        let fallback_key = if is_completion_key {
+                                            key!(Down)
+                                        } else {
+                                            key!(Enter)
+                                        };
+                                        if let EventResult::Consumed(callback) = completion
+                                            .handle_event(&Event::Key(fallback_key), &mut cx)
+                                        {
+                                            consumed = is_completion_key;
+                                            Some(callback)
+                                        } else {
+                                            None
+                                        }
                                     }
                                 };
 

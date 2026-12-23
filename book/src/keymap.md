@@ -344,7 +344,7 @@ Displays documentation for the selected completion item. Remapping currently not
 | `Enter`                     | Close menu and accept completion |
 | `Ctrl-c`                    | Close menu and reject completion |
 
-Any other keypresses result in the completion being accepted.
+Pressing the key bound to `completion` (default `Ctrl-x`) while the menu is open also selects the next entry. Any other keypresses result in the completion being accepted.
 
 ##### Signature-help Popup
 

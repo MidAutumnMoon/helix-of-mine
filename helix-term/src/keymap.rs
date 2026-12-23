@@ -301,6 +301,28 @@ impl Keymaps {
             .is_some_and(|node| node.contains_key(&key))
     }
 
+    /// Returns the command matched by `key` given pending/sticky state, without advancing state.
+    pub fn peek_command(&self, mode: Mode, key: KeyEvent) -> Option<MappableCommand> {
+        if key == key!(Esc) && !self.state.is_empty() {
+            return None;
+        }
+        let keymaps = &*self.map();
+        let root = self
+            .sticky
+            .as_ref()
+            .filter(|_| key != key!(Esc))
+            .or_else(|| keymaps[&mode].node())?;
+        let mut keys = self.state.iter().chain([&key]);
+        let mut trie = root.get(keys.next()?)?;
+        for event in keys {
+            trie = trie.node()?.get(event)?;
+        }
+        match trie {
+            KeyTrie::MappableCommand(cmd) => Some(cmd.clone()),
+            KeyTrie::Sequence(_) | KeyTrie::Node(_) => None,
+        }
+    }
+
     /// Lookup `key` in the keymap to try and find a command to execute. Escape
     /// key cancels pending keystrokes. If there are no pending keystrokes but a
     /// sticky node is in use, it will be cleared.
@@ -583,6 +605,54 @@ is_sticky = false
         "#;
         let result = toml::from_str::<KeyTrieNode>(invalid);
         assert!(result.is_err_and(|error| error.message().contains("Invalid key code 'is_sticky'")));
+    }
+
+    #[test]
+    fn peek_command_respects_pending_and_sticky() {
+        let map = hashmap! {
+            Mode::Insert => keymap!({ "Insert mode"
+                "C-x" => completion,
+                "j" => { "Prefix"
+                    "k" => normal_mode,
+                    "esc" => completion,
+                },
+                "Z" => { "Sticky" sticky=true
+                    "n" => move_char_right,
+                },
+            })
+        };
+        let mut keymaps = Keymaps::new(Box::new(Constant(map)));
+        let root_completion_key = "C-x".parse().unwrap();
+
+        assert_eq!(keymaps.peek_command(Mode::Insert, key!('j')), None);
+
+        assert!(matches!(
+            keymaps.get(Mode::Insert, key!('j')),
+            KeymapResult::Pending(_)
+        ));
+        assert_eq!(
+            keymaps.peek_command(Mode::Insert, key!('k')),
+            Some(MappableCommand::normal_mode)
+        );
+        assert_eq!(
+            keymaps.peek_command(Mode::Insert, root_completion_key),
+            None
+        );
+        assert_eq!(keymaps.peek_command(Mode::Insert, key!(Esc)), None);
+
+        keymaps.get(Mode::Insert, key!(Esc));
+        assert!(matches!(
+            keymaps.get(Mode::Insert, key!('Z')),
+            KeymapResult::Pending(_)
+        ));
+        assert_eq!(
+            keymaps.peek_command(Mode::Insert, key!('n')),
+            Some(MappableCommand::move_char_right)
+        );
+        assert_eq!(
+            keymaps.peek_command(Mode::Insert, root_completion_key),
+            None
+        );
     }
 
     #[test]
